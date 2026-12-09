@@ -1,0 +1,66 @@
+name: Auto-merge + deploy
+
+# When "Checks" passes on a pull request, merge it into main (squash) and deploy the engine.
+#   * Only PRs from branches of this repo (never forks), not drafts, without the "do-not-merge" label.
+#   * Only if the commit that passed is still the PR's head (a newer push waits for its own checks).
+#   * A merge made with GITHUB_TOKEN does not start other workflows, so the engine deploy
+#     (azure-engine.yml) is started here explicitly when the PR touched the engine.
+# To hold a PR back: open it as a draft, or add the "do-not-merge" label.
+on:
+  workflow_run:
+    workflows: [Checks]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Find the pull request
+        id: pr
+        run: |
+          pr=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" --jq '.[0]')
+          if [ -z "$pr" ] || [ "$pr" = "null" ]; then echo "No open PR for $BRANCH"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          num=$(jq -r .number <<<"$pr"); head=$(jq -r .head.sha <<<"$pr"); draft=$(jq -r .draft <<<"$pr")
+          base=$(jq -r .base.ref <<<"$pr"); hold=$(jq -r '[.labels[].name] | index("do-not-merge") != null' <<<"$pr")
+          echo "number=$num" >> "$GITHUB_OUTPUT"
+          if [ "$head" != "$SHA" ]; then echo "PR #$num has newer commits; waiting for their checks"; echo "go=false" >> "$GITHUB_OUTPUT"
+          elif [ "$draft" = "true" ] || [ "$hold" = "true" ]; then echo "PR #$num is a draft or labelled do-not-merge"; echo "go=false" >> "$GITHUB_OUTPUT"
+          elif [ "$base" != "main" ]; then echo "PR #$num targets $base, not main"; echo "go=false" >> "$GITHUB_OUTPUT"
+          else echo "go=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Merge
+        if: steps.pr.outputs.go == 'true'
+        run: |
+          n=${{ steps.pr.outputs.number }}
+          gh api -X PUT "repos/$REPO/pulls/$n/merge" -f merge_method=squash -f sha="$SHA"
+          gh api -X DELETE "repos/$REPO/git/refs/heads/$BRANCH" || true
+
+      - name: Deploy the engine if it changed
+        if: steps.pr.outputs.go == 'true'
+        run: |
+          n=${{ steps.pr.outputs.number }}
+          files=$(gh api --paginate "repos/$REPO/pulls/$n/files" --jq '.[].filename')
+          if grep -qE '^(app/|Dockerfile$|\.dockerignore$|\.github/workflows/azure-engine\.yml$)' <<<"$files"; then
+            gh workflow run azure-engine.yml --repo "$REPO" --ref main
+            echo "Engine deploy started"
+          else
+            echo "No engine files changed; nothing to deploy"
+          fi
