@@ -800,6 +800,7 @@ $("#btnConvert").onclick = async () => {
     furniture: furnState.need ? furnState.mode : "none", building_width: val("#o_bw"), wall_height: val("#o_wh") ?? 3,
     ext_wall: val("#o_ew"), int_wall: val("#o_iw"), door_height: val("#o_dh") ?? 2.1, head: val("#o_dh") ?? 2.1,
     sill: val("#o_ws") ?? 0.9, dxf_units: $("#o_units").value || null, plinth: val("#o_pl"),
+    clean: $("#o_clean").checked,
   };
   $("#btnConvert").disabled = true;
   if (S.job) await Jobs.discard(S.job);                 // moving on: the model on screen is no longer needed on the server

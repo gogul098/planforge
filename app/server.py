@@ -152,6 +152,10 @@ def check_image(path):
         raise HTTPException(413, "The image is too large ({} x {} px). Please send it at a lower resolution.".format(w, h))
 
 
+# geometry helpers switched on by the "clean" option (see ASSIST in pipeline/assemble.py)
+CLEAN_ASSIST = ("join_gaps", "snap_corners", "align_walls", "standard_sizes", "widen_doors")
+
+
 def _num(opt, key, default, lo, hi):
     """A number from the user's options, kept inside a sensible range (no NaN, no absurd sizes)."""
     v = opt.get(key)
@@ -184,6 +188,9 @@ def clean_options(raw):
         "plinth": _num(opt, "plinth", None, 0, 5),
         "furniture": opt.get("furniture") if opt.get("furniture") in ("copy", "manual", "none") else "copy",
         "dxf_units": None,
+        # tidy the model's wall mask into clean BIM geometry (join small gaps, meet corners, line walls up,
+        # standard thicknesses / door widths). On unless the user asks for the raw projection.
+        "clean": opt.get("clean", True) not in (False, 0, "0", "false", "off"),
     }
     if opt.get("dxf_units") not in (None, ""):
         if str(opt["dxf_units"]) not in {str(k) for k in UNIT_M}:
@@ -258,6 +265,7 @@ def run_job(job, src, ext, opt):
             P.INTERNAL_WALL_M = float(opt["int_wall"]) / 1000 if opt.get("int_wall") else None
             P.MAKE_FURNITURE = opt.get("furniture", "copy") == "copy"
             P.PLINTH_HEIGHT = float(opt["plinth"]) if opt.get("plinth") not in (None, "") else None
+            P.ASSIST = set(CLEAN_ASSIST) if opt.get("clean", True) else set()
             # speed on a small CPU (each can be turned back on with an environment variable):
             P.FLIP_TTA = os.environ.get("PLANFORGE_FLIP_TTA", "0") == "1"          # mirrored second pass: 2x model time
             P.PREVIEW_3D = os.environ.get("PLANFORGE_PREVIEW_3D", "0") == "1"      # 3D renders in preview.png

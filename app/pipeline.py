@@ -3182,6 +3182,8 @@ def _split_unsupported(walls, openings, segs, room, s, T):
     wallpx = cv2.dilate((room == WALL).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     Hh, Ww = wallpx.shape
     min_gap = 3 * s                       # any break longer than 2-3 px of antialiasing stays open
+    if "join_gaps" in ASSIST:             # the same reach join_gaps used to join the pieces: those stay joined,
+        min_gap = max(min_gap, 1.6 * T * s)   # wider breaks (an open porch front) are still cut out
     out_w, remap = [], {}
     for i, (w, sg) in enumerate(zip(walls, segs)):
         p0, p1 = np.array(sg["p0"], float), np.array(sg["p1"], float)
