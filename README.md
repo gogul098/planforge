@@ -78,7 +78,8 @@ plan ─► U-Net (rooms + icons) ─► vectorise walls/openings ─► OCR dim
 | `training/` | Kaggle notebooks + training code for both models (2× T4, DDP, fp16, EMA) |
 | `kaggle/` | `export_onnx.py` (publish ONNX models), `run_planforge_kaggle.py` (run the engine on Kaggle), diagnostics |
 | `.github/workflows/azure-engine.yml` | Every push to `main` that changes the engine builds the image and deploys it to the Azure Web App |
-| `.github/workflows/checks.yml` | Fails if `app/pipeline.py` or the Kaggle bundle was not rebuilt |
+| `.github/workflows/checks.yml` | Fails if `app/pipeline.py` or the Kaggle bundle was not rebuilt, or a test fails |
+| `.github/workflows/auto-merge.yml` | When Checks pass on a PR: squash-merge it into `main` and start the engine deploy. Hold a PR back as a draft or with the `do-not-merge` label |
 
 After changing anything in `pipeline/` or `app/`:
 
