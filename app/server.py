@@ -1,4 +1,5 @@
 """PlanForge: floor plan (DXF / PDF / PNG / JPG) -> exact 3D + Revit. FastAPI backend."""
+import asyncio
 import json
 import os
 import shutil
@@ -20,15 +21,18 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
+import jobstore
 import pipeline as P
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS = os.environ.get("PLANFORGE_JOBS") or os.path.join(tempfile.gettempdir(), "planforge_jobs")
 os.makedirs(JOBS, exist_ok=True)
 LOCK = threading.Lock()          # the pipeline uses module-level settings -> one plan at a time
-STATUS = {}                      # job -> {"state", "progress", "msg", ...}
+STATUS = {}                      # job -> {"state", "progress", "msg", ...}  (this instance's copy)
+STORE = jobstore.make_store()    # shared status + progress channel: Redis when REDIS_URL is set, else in memory
+BEAT_S = 10                      # a queued / running job refreshes its heartbeat this often
 UNIT_M = {0: None, 1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0, 14: 0.1}   # DXF $INSUNITS -> metres
 OUT_FILES = ("plan.json", "model.ifc", "model.glb", "model_faithful.glb", "preview.png", "build_in_revit.py")
 MAX_UPLOAD = 50 * 2 ** 20                                   # bytes
@@ -221,6 +225,11 @@ def load_input(path, ext, dxf_units):
 # ----------------------------------------------------------------------------- conversion job
 def _set(job, **kw):
     STATUS.setdefault(job, {}).update(kw)
+    STATUS[job]["beat"] = time.time()
+    try:                                   # shared + published: every watcher (SSE or poll, any instance) sees it
+        STORE.save(job, STATUS[job])
+    except Exception as e:
+        print("job store save failed:", type(e).__name__, e)
     try:                                   # persisted so a restarted server can still serve the job
         json.dump(STATUS[job], open(os.path.join(JOBS, job, "status.json"), "w"))
     except Exception:
@@ -245,7 +254,25 @@ def _shell_glb(plan, out):
     P.build_glb(plan, os.path.join(out, "shell.glb"), extra=None)
 
 
+def _heartbeat(job, stop):
+    """While the plan waits or converts, tell watchers this engine is still alive (and still has it)."""
+    while not stop.wait(BEAT_S):
+        if STATUS.get(job, {}).get("state") not in ("queued", "running"):
+            return
+        _set(job)
+
+
 def run_job(job, src, ext, opt):
+    stop = threading.Event()
+    threading.Thread(target=_heartbeat, args=(job, stop), daemon=True).start()
+    try:
+        _run_job(job, src, ext, opt)
+    finally:
+        stop.set()
+        RUNNING_HERE.discard(job)
+
+
+def _run_job(job, src, ext, opt):
     work = os.path.join(JOBS, job)
     out = os.path.join(work, "out")
     log = io.StringIO()
@@ -310,6 +337,10 @@ def new_key(job):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "owner.key"), "w") as f:
         f.write(_hash(key))
+    try:
+        STORE.set_key(job, _hash(key))
+    except Exception as e:
+        print("job store key failed:", type(e).__name__, e)
     return key
 
 
@@ -321,7 +352,12 @@ def owner(job, request):
     try:
         stored = open(kp).read().strip()
     except OSError:
-        raise HTTPException(404, "unknown job")
+        try:                                   # another instance / an earlier container took this plan
+            stored = STORE.get_key(job) or ""
+        except Exception:
+            stored = ""
+        if not stored:
+            raise HTTPException(404, "unknown job")
     if not key or not hmac.compare_digest(_hash(key), stored):
         raise HTTPException(404, "unknown job")
     return job
@@ -329,6 +365,11 @@ def owner(job, request):
 
 def _queue():
     """Jobs waiting or running, oldest first."""
+    if STORE.kind == "redis":
+        try:
+            return STORE.queue()
+        except Exception:
+            pass
     q = [(v.get("queued_at", 0), j) for j, v in STATUS.items() if v.get("state") in ("queued", "running")]
     return [j for _, j in sorted(q)]
 
@@ -362,6 +403,7 @@ async def convert(file: UploadFile = File(...), options: str = Form("{}")):
     ahead = len(_queue())
     _set(job, state="queued", progress=0.0, queued_at=time.time(), name=os.path.basename(file.filename or "plan")[:120],
          msg="Waiting in queue ({} plan{} ahead)".format(ahead, "" if ahead == 1 else "s") if ahead else "Starting")
+    RUNNING_HERE.add(job)
     threading.Thread(target=run_job, args=(job, src, ext, opt), daemon=True).start()
     return {"job": job, "key": key}
 
@@ -371,11 +413,7 @@ def status(job: str, request: Request, wait: float = 0):
     """wait > 0: long poll - the answer comes as soon as the status changes, or after `wait` seconds
     (max 25 s, well under Azure's 230 s request limit). One request every ~25 s instead of every second."""
     job = owner(job, request)
-    sp = os.path.join(JOBS, job, "status.json")
-    if job not in STATUS and os.path.exists(sp):
-        STATUS[job] = json.load(open(sp))
-        if STATUS[job].get("state") in ("queued", "running"):
-            STATUS[job].update(state="error", msg="Server restarted during conversion: please convert again")
+    _load_status(job)
     if job not in STATUS:
         raise HTTPException(404, "unknown job")
     if STATUS[job].get("state") == "queued":                # tell the user where they are in the queue
@@ -383,13 +421,102 @@ def status(job: str, request: Request, wait: float = 0):
         ahead = q.index(job) if job in q else 0
         if ahead:
             STATUS[job]["msg"] = "Waiting in queue ({} plan{} ahead)".format(ahead, "" if ahead == 1 else "s")
-    before = json.dumps(STATUS[job], sort_keys=True, default=str)
+    before = _view(STATUS[job])
     end = time.time() + min(max(wait, 0), 25)
     while time.time() < end and STATUS[job].get("state") not in ("done", "error"):
-        if json.dumps(STATUS[job], sort_keys=True, default=str) != before:
+        if job not in RUNNING_HERE:              # converting on another instance: follow it through the store
+            _load_status(job)
+        if _view(STATUS[job]) != before:
             break
         time.sleep(0.5)
     return STATUS[job]
+
+
+@app.get("/api/events/{job}")
+async def events(job: str, request: Request):
+    """Server-sent events: the plan's status as it changes ("status" events, same body as /api/status), pushed from
+    the job store's channel (Redis pub/sub when REDIS_URL is set). A comment line every EVENT_PING_S keeps Azure's
+    front end from closing an idle stream; the stream ends when the plan is done / failed, or after EVENT_MAX_S
+    (the browser then reconnects). /api/status stays as the polling fallback."""
+    job = await asyncio.to_thread(owner, job, request)
+    await asyncio.to_thread(_load_status, job)
+    if job not in STATUS:
+        raise HTTPException(404, "unknown job")
+
+    def current():
+        _load_status(job)
+        st = dict(STATUS.get(job) or {})
+        if st.get("state") == "queued":
+            q = _queue()
+            ahead = q.index(job) if job in q else 0
+            if ahead:
+                st["msg"] = "Waiting in queue ({} plan{} ahead)".format(ahead, "" if ahead == 1 else "s")
+        return st
+
+    def frame(st):
+        return "event: status\ndata: {}\n\n".format(json.dumps(st, default=str))
+
+    async def stream():
+        end = time.time() + EVENT_MAX_S
+        sub = STORE.subscribe(job, EVENT_PING_S)
+        try:
+            await sub.__anext__()                          # subscribed: from here no change can be missed
+            st = await asyncio.to_thread(current)
+            last = _view(st)
+            yield "retry: 3000\n" + frame(st)
+            while st.get("state") not in ("done", "error") and time.time() < end:
+                msg = await sub.__anext__()
+                if await request.is_disconnected():
+                    return
+                if msg is None:                            # quiet: ping, and re-check (catches a dead engine)
+                    yield ": ping\n\n"
+                st = await asyncio.to_thread(current)
+                if _view(st) != last:
+                    last = _view(st)
+                    yield frame(st)
+        finally:
+            await sub.aclose()
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+EVENT_PING_S = float(os.environ.get("PLANFORGE_EVENT_PING_S", "15"))
+EVENT_MAX_S = float(os.environ.get("PLANFORGE_EVENT_MAX_S", "600"))
+RUNNING_HERE = set()                         # jobs this instance is converting (their STATUS is always current)
+LOST = "The engine restarted during conversion: please convert again"
+
+
+def _view(st):
+    return json.dumps({k: v for k, v in st.items() if k != "beat"}, sort_keys=True, default=str)
+
+
+def _load_status(job):
+    """Bring STATUS[job] up to date from the shared store (or this instance's disk), and mark a job whose engine
+    stopped (no heartbeat) as failed instead of leaving its watchers waiting."""
+    if job in RUNNING_HERE:
+        return
+    st = None
+    try:
+        st = STORE.get(job)
+    except Exception:
+        pass
+    sp = os.path.join(JOBS, job, "status.json")
+    if st is None and os.path.exists(sp):
+        try:
+            st = json.load(open(sp))
+        except Exception:
+            st = None
+        if st and st.get("state") in ("queued", "running") and STORE.kind == "memory":
+            st.update(state="error", msg=LOST)            # this process restarted: nobody else has the job
+    if st is None:
+        return
+    if jobstore.is_stale(st):
+        st.update(state="error", msg=LOST)
+        STATUS[job] = st
+        _set(job)
+        return
+    STATUS[job] = st
 
 
 import logging  # noqa: E402
@@ -397,7 +524,8 @@ import logging  # noqa: E402
 
 class _QuietStatus(logging.Filter):            # keep the log readable: no line per status check
     def filter(self, rec):
-        return "/api/status/" not in rec.getMessage()
+        m = rec.getMessage()
+        return "/api/status/" not in m and "/api/events/" not in m
 
 
 logging.getLogger("uvicorn.access").addFilter(_QuietStatus())
@@ -419,11 +547,16 @@ def delete_job(job: str, request: Request):
     instead of waiting for the 24 h cleanup. A plan still in the queue or converting is not touched."""
     job = owner(job, request)
     work = os.path.join(JOBS, job)
+    _load_status(job)
     if STATUS.get(job, {}).get("state") in ("queued", "running"):
         raise HTTPException(409, "This plan is still converting")
     existed = os.path.isdir(work)
     shutil.rmtree(work, ignore_errors=True)
     STATUS.pop(job, None)
+    try:
+        STORE.drop(job)
+    except Exception:
+        pass
     return {"deleted": existed}
 
 

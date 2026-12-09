@@ -38,6 +38,7 @@ and again after every retrain. It also moves the `prod` tag, so the engine picks
    | `PLANFORGE_FLIP_TTA` | optional, `1` = also read the mirrored plan (2x model time, slightly smoother masks; default off) |
    | `PLANFORGE_FURNITURE_ZOOMS` | optional, detector zooms, e.g. `0.75,1.0,1.4` (each zoom costs a full pass; default `1.0`) |
    | `PLANFORGE_PREVIEW_3D` | optional, `1` = 3D renders in preview.png (slow on CPU; default off) |
+   | `REDIS_URL` | optional, job status + progress channel, e.g. `rediss://:<access key>@<name>.redis.cache.windows.net:6380/0` (see below; default: in the engine's memory) |
 
    Also turn **Always On** off if you want it to sleep when idle (first request then waits for a cold start).
 4. **Make the image pullable:** GitHub profile -> Packages -> `planforge-engine` -> Package settings ->
@@ -53,6 +54,25 @@ and again after every retrain. It also moves the `prod` tag, so the engine picks
 6. **Website:** on vercel.com -> Add New -> Project -> import `gogul098/planforge`, **Root Directory `app/static`**,
    Framework preset *Other*, no build command. Every push to `main` redeploys it.
    The engine URL is set in `app/static/config.js`; `?api=<engine URL>` overrides it for testing.
+
+## Live progress: server-sent events + Redis (optional)
+The website follows a conversion over **server-sent events**: `GET /api/events/<job>` (with the plan's
+`X-Plan-Key`) pushes a `status` event on every change, sends a `: ping` comment every 15 s so Azure's front end never
+sees an idle request (its limit is 230 s), and ends when the plan is done or failed. If the stream cannot be used
+(three failed streams in a row) the page falls back to long-polling `/api/status/<job>?wait=25`.
+
+With `REDIS_URL` set, the engine keeps each plan's status, key hash and the queue in Redis and publishes every change
+on the channel `pf:job:<job>`; the event stream subscribes to it. Status then survives an engine restart and is shared
+by every instance. A queued / running plan refreshes a heartbeat every 10 s; if it stops for 90 s
+(`PLANFORGE_STALE_S`) the engine restarted mid-plan and watchers are told so instead of waiting.
+Without `REDIS_URL` (or if Redis is unreachable at start-up) the same works in the engine's memory, as before.
+
+To add Redis: create an **Azure Cache for Redis** (Basic C0 is enough) in `planforge-rg`, copy its primary access key
+and set `REDIS_URL=rediss://:<key>@<name>.redis.cache.windows.net:6380/0`.
+
+Still per instance: the uploaded plan and the output files stay on the instance that converted them, and a
+conversion still runs inside the web process, so a restart mid-plan fails that plan (now reported at once).
+Keep the Web App at one instance, or move outputs to Blob Storage and the conversion to a separate worker first.
 
 ## Notes
 - After an idle period the first conversion waits for the container to start and the models to load from Blob.

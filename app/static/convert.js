@@ -10,6 +10,27 @@ const scene = $("#scene");
 
 // ---- the slideshow: real buildings, photographs from Wikimedia Commons (loaded by the visitor's browser) ----
 const commons = (f) => "https://commons.wikimedia.org/wiki/Special:FilePath/" + encodeURIComponent(f) + "?width=2200";
+
+// Read the engine's /api/events stream (fetch, not EventSource, so the plan key stays in a header).
+// Resolves "ended" when the stream closes, "gone" if the job is unknown; rejects if the stream cannot be used.
+async function watchEvents(job, signal, onStatus) {
+  const r = await fetch(`${API}/api/events/${job}`, { signal, headers: Jobs.auth(job, { Accept: "text/event-stream" }) });
+  if (r.status === 404) return "gone";
+  if (!r.ok || !r.body || !(r.headers.get("content-type") || "").includes("text/event-stream")) throw new Error("no stream");
+  const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await rd.read();
+    if (done) return "ended";
+    buf += value.replace(/\r\n/g, "\n");
+    let k;
+    while ((k = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, k); buf = buf.slice(k + 2);
+      const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+      if (data) onStatus(JSON.parse(data));
+    }
+  }
+}
 const BUILDINGS = [
   { f: "Fallingwater, also known as the Edgar J. Kaufmann, Sr., residence, Pennsylvania, by Carol M. Highsmith.jpg",
     name: "Fallingwater", model: "fallingwater", meta: "Frank Lloyd Wright, Pennsylvania, 1939", credit: "Photo: Carol M. Highsmith, Library of Congress, public domain" },
@@ -134,8 +155,22 @@ $("#cancel").onclick = async () => {
       leaving = true; abort.abort();
       location.replace("app.html" + (q.get("api") ? "?api=" + encodeURIComponent(q.get("api")) : "") + (q.get("api") ? "&" : "?") + "waiting=" + job);
     };
-    let st, misses = 0, first = true;
+    let st, misses = 0, first = true, sseFails = 0;
+    const show = (x) => { st = x; progress(st.progress, st.msg); Jobs.upsert(job, { state: st.state, progress: st.progress, msg: st.msg }); };
+    // 1) server-sent events: the engine pushes every status change (Redis channel behind it). Reconnects when the
+    //    stream ends early; after 3 failed streams in a row, falls back to 2) polling.
+    while (sseFails < 3) {
+      const t0 = Date.now();
+      let r = await watchEvents(job, abort.signal, show).catch((e) => (abort.signal.aborted ? "aborted" : "failed"));
+      if (r === "ended" && Date.now() - t0 < 5000 && !(st && (st.state === "done" || st.state === "error"))) r = "failed";   // closed at once: a proxy that does not stream
+      if (r === "aborted") return;
+      if (r === "gone") throw new Error("the engine restarted and lost this job. Please convert again.");
+      if (st && (st.state === "done" || st.state === "error")) break;
+      sseFails = r === "failed" ? sseFails + 1 : 0;
+      if (r === "failed") await new Promise((res) => setTimeout(res, 2000));
+    }
     for (;;) {
+      if (st && (st.state === "done" || st.state === "error")) break;
       let r2;
       try { r2 = await fetch(`${API}/api/status/${job}?wait=${first ? 0 : 25}`, { signal: abort.signal, headers: Jobs.auth(job) }); } catch (e) { if (abort.signal.aborted) return; r2 = null; }
       if (!r2 || r2.status >= 500) {
